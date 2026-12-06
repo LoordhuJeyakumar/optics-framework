@@ -24,7 +24,7 @@ from playwright.async_api import (
     TimeoutError as PlaywrightTimeoutError,
 )
 from optics_framework.common.config_handler import env_names, expand_env
-from optics_framework.common.display import app_env, no_display_hint, shows_no_display
+from optics_framework.common.display import no_display_hint, shows_no_display
 from optics_framework.common.driver_interface import DriverInterface
 from optics_framework.common.error import OpticsError, Code, plain
 from optics_framework.common.eventSDK import EventSDK
@@ -297,13 +297,12 @@ class Playwright(DriverInterface):
         )
 
     async def _launch_app_async(self, app_identifier, event_name):
-        started_browser = starting = False
+        started_browser = False
         try:
             if self.page is None or self.page.is_closed():
                 await self._end_session()
-                started_browser = starting = True
+                started_browser = True
                 await self._start_browser()
-                starting = False
 
             if app_identifier:
                 internal_logger.debug("[Playwright] Navigating to %s", app_identifier)
@@ -323,22 +322,20 @@ class Playwright(DriverInterface):
             if started_browser:
                 await self._cleanup_resources()
             internal_logger.debug("[Playwright] Launch failed", exc_info=True)
-            hint = self._no_display_hint(e) if starting else None
-            # With the cause named in the hint, the browser's log adds only noise; without one, its later lines
-            # (a missing library, say) are what says why, so the message keeps them, as before.
-            raise OpticsError(Code.E0102, "The app did not launch" if hint else str(e), cause=e, hint=hint)
+            raise OpticsError(Code.E0102, str(e), cause=e)
 
-    def _no_display_hint(self, error: Exception) -> str | None:
-        """The fix when a local browser or Electron app said, as it failed to start, that it found no display."""
-        if self._remote() or not shows_no_display(str(error)):
-            return None
-        if not self._setting("app", None):
-            return no_display_hint(electron=False)
+    @staticmethod
+    async def _start_local(launch):
+        """Await the call that starts a local browser. Only that call's failure can mean the browser found no
+        display; a failure once it runs keeps its own message. An Electron app's start says this itself."""
         try:
-            pinned = app_env(self._setting("env", None))
-        except OpticsError:
-            pinned = None
-        return no_display_hint(electron=True, app_env=pinned, args=list(self._setting("args", None) or []))
+            return await launch
+        except PlaywrightError as e:
+            if not shows_no_display(str(e)):
+                raise
+            # With the cause named in the hint, the browser's log adds only noise; without one, its later lines
+            # (a missing library, say) are what says why, so the message keeps them.
+            raise OpticsError(Code.E0102, "The app did not launch", cause=e, hint=no_display_hint(electron=False)) from e
 
     async def _start_browser(self):
         # A new browser starts a new log: Launch App after Close And Terminate App reuses this driver.
@@ -360,7 +357,7 @@ class Playwright(DriverInterface):
             await self._open_persistent(browser_type)
         else:
             internal_logger.info("[Playwright] Launching browser")
-            self._browser = await self._launch_browser(browser_type)
+            self._browser = await self._start_local(self._launch_browser(browser_type))
             await self._open_new_context(unmask_headless=self._headless_chromium())
         self._context.set_default_timeout(self.element_timeout_s() * 1000)
         await self._allow_page_copies()
@@ -498,10 +495,10 @@ class Playwright(DriverInterface):
                 *options.get("ignore_default_args", []), "--use-mock-keychain", "--password-store=basic",
             ]
         internal_logger.info("[Playwright] Launching browser with a user data directory")
-        self._context = await browser_type.launch_persistent_context(
+        self._context = await self._start_local(browser_type.launch_persistent_context(
             str(pathlib.Path(user_data).expanduser()), headless=self._setting("headless", False),
             **options, **self._context_options(),
-        )
+        ))
         pages = self._context.pages
         self.page = pages[0] if pages else await self._context.new_page()
 
